@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 自动修复 Windows 换行符 (行尾的 # 用来吃掉 \r，请勿删除)
-if grep -q $'\r' "$0" 2>/dev/null; then sed -i 's/\r$//' "$0"; exec bash "$0" "$@"; fi #
+# 自动修复 Windows 换行符 (仅对普通文件生效；bash <(curl ...) 方式运行时跳过)
+if [ -f "$0" ] && grep -q $'\r' "$0" 2>/dev/null; then sed -i 's/\r$//' "$0"; exec bash "$0" "$@"; fi
 # iclk 一键脚本
 # 用法: bash iclk.sh            (菜单，首次运行后可直接输入 iclk)
 #       bash iclk.sh ss2022 [install|show|name|restart|uninstall]
