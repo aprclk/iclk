@@ -5,6 +5,7 @@ if [ -f "$0" ] && grep -q $'\r' "$0" 2>/dev/null; then sed -i 's/\r$//' "$0"; ex
 # 用法: bash iclk.sh            (菜单，首次运行后可直接输入 iclk)
 #       bash iclk.sh ss2022 [install|show|name|restart|uninstall]
 #       bash iclk.sh tools  [info|bbr|speed|media|time]
+#       bash iclk.sh snell  [install|show|restart|uninstall]
 
 BIN=/usr/local/bin/ssserver
 CONF_DIR=/etc/shadowsocks-rust
@@ -19,7 +20,7 @@ if [ "$(id -u)" != "0" ]; then red "请用 root 运行"; exit 1; fi
 
 # ================= 通用 =================
 install_deps(){
-  local pkgs="curl openssl jq"
+  local pkgs="curl openssl jq unzip"
   if command -v apt >/dev/null 2>&1; then
     apt update -y && apt install -y $pkgs xz-utils
   elif command -v dnf >/dev/null 2>&1; then
@@ -449,6 +450,164 @@ remove_shortcut(){
   green "已删除快捷命令 iclk"
 }
 
+# ================= Snell =================
+SNELL_VER=v5.0.1
+SNELL_BIN=/usr/local/bin/snell-server
+SNELL_DIR=/etc/snell
+SNELL_CONF=$SNELL_DIR/snell-server.conf
+SNELL_SVC=/etc/systemd/system/snell.service
+
+snell_arch(){
+  case "$(uname -m)" in
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo aarch64 ;;
+    i686|i386) echo i386 ;;
+    *) return 1 ;;
+  esac
+}
+
+snell_show(){
+  [ -f "$SNELL_CONF" ] || { red "Snell 未安装"; return 1; }
+  local PORT PSK IP NAME
+  PORT=$(grep -E '^listen' $SNELL_CONF | sed -E 's/.*:([0-9]+).*/\1/')
+  PSK=$(grep -E '^psk' $SNELL_CONF | sed -E 's/^psk *= *//')
+  NAME=$(cat $SNELL_DIR/name 2>/dev/null); [ -z "$NAME" ] && NAME=snell
+  IP=$(get_ip)
+  echo
+  green "===== Snell 配置 ====="
+  echo "名称:   $NAME"
+  echo "地址:   $IP"
+  echo "端口:   $PORT"
+  echo "PSK:    $PSK"
+  echo "版本:   $SNELL_VER"
+  if systemctl is-active --quiet snell; then
+    echo "状态:   $(green 运行中)"
+  else
+    echo "状态:   $(red 未运行)"
+  fi
+  echo
+  green "Surge 配置 (加到 [Proxy] 下面):"
+  echo "$NAME = snell, $IP, $PORT, psk=$PSK, version=5"
+  echo
+  yellow "提示: 云服务器需在安全组放行 $PORT 的 TCP+UDP；Snell 目前主要在 Surge 中使用"
+  echo
+}
+
+snell_install(){
+  install_deps || return 1
+  local ARCH URL TMP PORT NAME PSK OLD_PORT
+  ARCH=$(snell_arch) || { red "不支持的架构: $(uname -m)"; return 1; }
+  URL="https://dl.nssurge.com/snell/snell-server-${SNELL_VER}-linux-${ARCH}.zip"
+  green "下载 Snell ${SNELL_VER} ($ARCH)"
+  TMP=$(mktemp -d)
+  if ! curl -fL --max-time 120 -o $TMP/snell.zip "$URL"; then red "下载失败"; rm -rf $TMP; return 1; fi
+  if ! unzip -o -q $TMP/snell.zip -d $TMP; then red "解压失败"; rm -rf $TMP; return 1; fi
+  systemctl stop snell 2>/dev/null
+  install -m 755 $TMP/snell-server $SNELL_BIN
+  rm -rf $TMP
+  $SNELL_BIN --version >/dev/null 2>&1 || true
+
+  [ -f "$SNELL_CONF" ] && OLD_PORT=$(grep -E '^listen' $SNELL_CONF | sed -E 's/.*:([0-9]+).*/\1/')
+  while true; do
+    read -rp "端口 (回车随机): " PORT
+    [ -z "$PORT" ] && PORT=$(shuf -i 20000-60000 -n 1)
+    if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+      red "端口无效，请输入 1-65535"; continue
+    fi
+    if [ "$PORT" != "$OLD_PORT" ] && port_in_use "$PORT"; then
+      red "端口 $PORT 已被占用，请换一个"; continue
+    fi
+    break
+  done
+  read -rp "节点名称 (回车默认 snell): " NAME
+  [ -z "$NAME" ] && NAME=snell
+  PSK=$(openssl rand -hex 16)
+
+  mkdir -p $SNELL_DIR
+  echo "$NAME" > $SNELL_DIR/name
+  cat > $SNELL_CONF <<EOF
+[snell-server]
+listen = 0.0.0.0:$PORT
+psk = $PSK
+ipv6 = false
+EOF
+
+  cat > $SNELL_SVC <<EOF
+[Unit]
+Description=Snell Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=$SNELL_BIN -c $SNELL_CONF
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=51200
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q active; then
+    ufw allow $PORT >/dev/null 2>&1
+  fi
+  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --permanent --add-port=$PORT/tcp >/dev/null 2>&1
+    firewall-cmd --permanent --add-port=$PORT/udp >/dev/null 2>&1
+    firewall-cmd --reload >/dev/null 2>&1
+  fi
+
+  systemctl daemon-reload
+  systemctl enable snell >/dev/null 2>&1
+  systemctl reset-failed snell 2>/dev/null
+  systemctl restart snell
+  sleep 2
+  if systemctl is-active --quiet snell; then
+    green "Snell 安装成功并已启动"
+    snell_show
+  else
+    red "启动失败，日志如下:"
+    journalctl -u snell --no-pager -n 15
+    return 1
+  fi
+}
+
+snell_restart(){
+  systemctl reset-failed snell 2>/dev/null
+  systemctl restart snell && sleep 1
+  systemctl is-active --quiet snell && green "已重启" || red "重启失败: journalctl -u snell -e"
+}
+
+snell_uninstall(){
+  read -rp "确定卸载 Snell? [y/N]: " y
+  [[ "$y" =~ ^[yY]$ ]] || return 0
+  systemctl disable --now snell 2>/dev/null
+  rm -f $SNELL_SVC $SNELL_BIN; rm -rf $SNELL_DIR
+  systemctl daemon-reload
+  green "已卸载 Snell"
+}
+
+snell_menu(){
+  while true; do
+    echo
+    green "======== Snell ========"
+    echo " 1) 安装 / 重装"
+    echo " 2) 查看配置和链接"
+    echo " 3) 重启服务"
+    echo " 4) 卸载"
+    echo " 0) 返回"
+    read -rp "请选择: " c
+    case "$c" in
+      1) snell_install ;;
+      2) snell_show ;;
+      3) snell_restart ;;
+      4) snell_uninstall ;;
+      0) return ;;
+      *) red "无效选项" ;;
+    esac
+  done
+}
+
 # ================= 主菜单 =================
 main_menu(){
   while true; do
@@ -456,6 +615,7 @@ main_menu(){
     green "========== iclk 一键脚本 =========="
     echo " 1) SS2022"
     echo " 2) 系统工具 (BBR/测速/流媒体检测)"
+    echo " 3) Snell"
     echo " 8) 更新脚本"
     echo " 9) 删除快捷命令 iclk"
     echo " 0) 退出"
@@ -463,6 +623,7 @@ main_menu(){
     case "$c" in
       1) ss_menu ;;
       2) tools_menu ;;
+      3) snell_menu ;;
       8) update_script ;;
       9) remove_shortcut ;;
       0) exit 0 ;;
@@ -482,6 +643,14 @@ case "$1" in
       restart) ss_restart ;;
       uninstall) ss_uninstall ;;
       *) ss_menu ;;
+    esac ;;
+  snell)
+    case "$2" in
+      install) snell_install ;;
+      show) snell_show ;;
+      restart) snell_restart ;;
+      uninstall) snell_uninstall ;;
+      *) snell_menu ;;
     esac ;;
   tools|tool)
     case "$2" in
